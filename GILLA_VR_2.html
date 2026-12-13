@@ -1,0 +1,609 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GILLA VR 2</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#05060d;font-family:system-ui,sans-serif;color:#fff}
+  #info{position:fixed;top:14px;left:14px;right:14px;text-align:center;pointer-events:none;text-shadow:0 2px 8px #000}
+  #info h1{margin:0;font-size:30px;letter-spacing:4px}
+  #info p{margin:6px 0;opacity:.85;font-size:14px}
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="info">
+  <h1>GILLA VR 2</h1>
+  <p id="msg">Открой эту страницу в Meta Quest Browser (или в Chrome/Edge с гарнитурой) и нажми «Enter VR».</p>
+</div>
+<script type="module">
+import * as THREE from 'three';
+import { VRButton } from 'three/addons/webxr/VRButton.js';
+
+/* ============ НАСТРОЙКИ ============ */
+const G = 9.0;          // гравитация
+const HAND_R = 0.11;    // радиус «ладони»
+const MAXV = 15;        // предельная скорость
+const BOOST = 1.3;      // усиление прыжка при отпускании
+const BOUNCE = 1.8;     // множитель на батутах
+const ARENA = 38;       // половина размера арены
+
+/* ============ СЦЕНА ============ */
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+document.body.appendChild(renderer.domElement);
+document.body.appendChild(VRButton.createButton(renderer));
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0a0e1f);
+scene.fog = new THREE.Fog(0x0a0e1f, 18, 80);
+
+const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.05, 250);
+const rig = new THREE.Group();
+rig.add(camera);
+scene.add(rig);
+
+scene.add(new THREE.HemisphereLight(0x9db4ff, 0x1a1030, 1.1));
+const sun = new THREE.DirectionalLight(0xffffff, 0.9);
+sun.position.set(10, 30, 10);
+scene.add(sun);
+
+// звёзды
+{
+  const n = 800, pos = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2, b = Math.random() * 1.3 + 0.1, r = 120;
+    pos[i * 3] = Math.cos(a) * Math.sin(b) * r;
+    pos[i * 3 + 1] = Math.cos(b) * r;
+    pos[i * 3 + 2] = Math.sin(a) * Math.sin(b) * r;
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  scene.add(new THREE.Points(g, new THREE.PointsMaterial({ size: 0.6, color: 0xffffff, fog: false })));
+}
+
+/* ============ АРЕНА ============ */
+const solids = [];   // AABB
+const tops = [];     // верхние точки платформ (для бананов)
+const PALETTE = [0x22d3ee, 0xa78bfa, 0x34d399, 0xf472b6, 0xfbbf24];
+
+function addBox(cx, cy, cz, w, h, d, color, opts = {}) {
+  const geo = new THREE.BoxGeometry(w, h, d);
+  const mat = new THREE.MeshStandardMaterial({
+    color: new THREE.Color(color).multiplyScalar(0.5),
+    emissive: color, emissiveIntensity: opts.bouncy ? 0.55 : 0.22,
+    roughness: 0.7, metalness: 0.1
+  });
+  const m = new THREE.Mesh(geo, mat);
+  m.position.set(cx, cy, cz);
+  scene.add(m);
+  if (!opts.noEdges) {
+    const e = new THREE.LineSegments(new THREE.EdgesGeometry(geo), new THREE.LineBasicMaterial({ color }));
+    e.position.copy(m.position);
+    scene.add(e);
+  }
+  const s = {
+    min: new THREE.Vector3(cx - w / 2, cy - h / 2, cz - d / 2),
+    max: new THREE.Vector3(cx + w / 2, cy + h / 2, cz + d / 2),
+    bouncy: !!opts.bouncy
+  };
+  solids.push(s);
+  return s;
+}
+
+function rngMaker(seed) {
+  return function () {
+    seed |= 0; seed = seed + 0x6D2B79F5 | 0;
+    let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+const rnd = rngMaker(20261213);
+
+function buildArena() {
+  // земля
+  addBox(0, -0.5, 0, ARENA * 2, 1, ARENA * 2, 0x1b2a5a, { noEdges: true });
+  const grid = new THREE.GridHelper(ARENA * 2, 38, 0x3b55c0, 0x1c2a66);
+  grid.position.y = 0.02;
+  scene.add(grid);
+  // стены
+  const wh = 16;
+  addBox(0, wh / 2, -ARENA - 0.5, ARENA * 2, wh, 1, 0x1e3a8a, { noEdges: true });
+  addBox(0, wh / 2, ARENA + 0.5, ARENA * 2, wh, 1, 0x1e3a8a, { noEdges: true });
+  addBox(-ARENA - 0.5, wh / 2, 0, 1, wh, ARENA * 2, 0x1e3a8a, { noEdges: true });
+  addBox(ARENA + 0.5, wh / 2, 0, 1, wh, ARENA * 2, 0x1e3a8a, { noEdges: true });
+
+  // спиральная башня
+  for (let i = 0; i < 10; i++) {
+    const a = i * 0.75, x = Math.cos(a) * 6, z = -16 + Math.sin(a) * 6;
+    const top = 1.3 + i * 1.05;
+    addBox(x, top - 0.25, z, 2.4, 0.5, 2.4, PALETTE[i % PALETTE.length]);
+    tops.push({ x, y: top, z });
+  }
+  addBox(0, 6, -16, 1, 12, 1, 0x60a5fa);       // колонна башни
+  addBox(0, 12.25, -16, 4, 0.5, 4, 0xfbbf24);   // вершина
+  tops.push({ x: 0, y: 12.5, z: -16 });
+
+  // случайные платформы
+  for (let i = 0; i < 28; i++) {
+    let x, z;
+    do { x = (rnd() * 2 - 1) * 33; z = (rnd() * 2 - 1) * 33; }
+    while (Math.hypot(x, z) < 6 || Math.hypot(x, z + 16) < 9);
+    const w = 2 + rnd() * 3, d = 2 + rnd() * 3, top = 1.5 + rnd() * 8;
+    const col = PALETTE[Math.floor(rnd() * PALETTE.length)];
+    addBox(x, top - 0.25, z, w, 0.5, d, col);
+    tops.push({ x, y: top, z });
+    if (rnd() < 0.4) addBox(x, (top - 0.5) / 2, z, 0.5, top - 0.5, 0.5, 0x475569);
+  }
+
+  // батуты
+  for (let i = 0; i < 7; i++) {
+    const x = (rnd() * 2 - 1) * 30, z = (rnd() * 2 - 1) * 30;
+    if (Math.hypot(x, z) < 4) continue;
+    addBox(x, 0.15, z, 3, 0.3, 3, 0xff3ea5, { bouncy: true });
+  }
+}
+buildArena();
+
+/* ============ ПАНЕЛИ (canvas) ============ */
+function makePanel(w, h, pw, ph) {
+  const cv = document.createElement('canvas');
+  cv.width = pw; cv.height = ph;
+  const ctx = cv.getContext('2d');
+  const tex = new THREE.CanvasTexture(cv);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const mesh = new THREE.Mesh(
+    new THREE.PlaneGeometry(w, h),
+    new THREE.MeshBasicMaterial({ map: tex, transparent: true, side: THREE.DoubleSide })
+  );
+  return { mesh, ctx, cv, tex };
+}
+
+const menu = makePanel(2.4, 1.5, 768, 480);
+menu.mesh.position.set(0, 1.55, -2.2);
+scene.add(menu.mesh);
+
+const hud = makePanel(0.2, 0.12, 320, 192);
+hud.mesh.position.set(0, 0.09, 0.04);
+hud.mesh.rotation.x = -Math.PI / 2.5;
+
+function panelBg(p) {
+  const { ctx, cv } = p;
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  ctx.fillStyle = 'rgba(8,10,28,0.88)';
+  ctx.fillRect(0, 0, cv.width, cv.height);
+  ctx.strokeStyle = '#22d3ee';
+  ctx.lineWidth = 6;
+  ctx.strokeRect(3, 3, cv.width - 6, cv.height - 6);
+}
+
+function drawMenu() {
+  panelBg(menu);
+  const c = menu.ctx;
+  c.textAlign = 'center';
+  c.fillStyle = '#22d3ee'; c.font = 'bold 76px sans-serif';
+  c.fillText('GILLA VR 2', 384, 100);
+  c.fillStyle = '#fff';
+  if (state === 'over') {
+    c.font = 'bold 40px sans-serif';
+    c.fillText('Игра окончена!  Счёт: ' + score + '   Рекорд: ' + best, 384, 170);
+  } else {
+    c.font = '34px sans-serif';
+    c.fillText('Беги, отталкиваясь руками от земли и стен', 384, 165);
+  }
+  c.font = '30px sans-serif'; c.fillStyle = '#cbd5e1';
+  c.fillText('Собирай бананы · бей монстра быстрым ударом руки', 384, 225);
+  c.fillText('Розовые батуты подбрасывают в 2 раза выше', 384, 265);
+  c.fillText('Грип (боковая кнопка) — сменить цвет шерсти', 384, 305);
+  c.fillStyle = '#fbbf24'; c.font = 'bold 44px sans-serif';
+  c.fillText('Нажми курок, чтобы начать', 384, 400);
+  menu.tex.needsUpdate = true;
+}
+
+function drawHud() {
+  panelBg(hud);
+  const c = hud.ctx;
+  c.textAlign = 'left'; c.fillStyle = '#fff'; c.font = 'bold 38px sans-serif';
+  c.fillText('Счёт  ' + score, 22, 56);
+  c.fillStyle = '#f87171';
+  c.fillText('♥'.repeat(Math.max(0, lives)) + '♡'.repeat(Math.max(0, 3 - lives)), 22, 106);
+  c.fillStyle = '#34d399'; c.font = '30px sans-serif';
+  c.fillText('Уровень ' + level + '   Рекорд ' + best, 22, 150);
+  if (pingShow > 0) { c.fillStyle = '#ff3050'; c.fillText('!! МОНСТР ВИДЕН !!', 22, 182); }
+  hud.tex.needsUpdate = true;
+}
+
+/* ============ ЗВУК ============ */
+let actx = null;
+function ensureAudio() {
+  if (!actx) { try { actx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} }
+  if (actx && actx.state === 'suspended') actx.resume();
+}
+function beep(f, d = 0.1, type = 'sine', v = 0.15, slide = 0) {
+  if (!actx) return;
+  try {
+    const t = actx.currentTime, o = actx.createOscillator(), g = actx.createGain();
+    o.type = type; o.frequency.setValueAtTime(f, t);
+    if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(30, f + slide), t + d);
+    g.gain.setValueAtTime(v, t); g.gain.exponentialRampToValueAtTime(0.001, t + d);
+    o.connect(g); g.connect(actx.destination);
+    o.start(t); o.stop(t + d);
+  } catch (e) {}
+}
+
+/* ============ РУКИ ============ */
+const FUR = [0x8b5a2b, 0x9ca3af, 0xf59e0b, 0x111827, 0xf472b6, 0x38bdf8];
+let furIdx = 0;
+const hands = [];
+for (let i = 0; i < 2; i++) {
+  const ctrl = renderer.xr.getController(i);
+  const grip = renderer.xr.getControllerGrip(i);
+  rig.add(ctrl); rig.add(grip);
+  const mesh = new THREE.Mesh(
+    new THREE.SphereGeometry(0.09, 18, 14),
+    new THREE.MeshStandardMaterial({ color: FUR[furIdx], roughness: 0.85 })
+  );
+  grip.add(mesh);
+  const h = {
+    ctrl, grip, mesh, pad: null, side: 'right',
+    prev: new THREE.Vector3(), has: false, touching: false,
+    handVel: new THREE.Vector3(), w: new THREE.Vector3(), hit: null
+  };
+  ctrl.addEventListener('connected', e => {
+    h.pad = e.data.gamepad || null;
+    h.side = e.data.handedness;
+    if (h.side === 'left') ctrl.add(hud.mesh);
+  });
+  ctrl.addEventListener('selectstart', () => { ensureAudio(); if (state !== 'play' && performance.now() > lockUntil) startGame(); });
+  ctrl.addEventListener('squeezestart', () => {
+    furIdx = (furIdx + 1) % FUR.length;
+    hands.forEach(x => x.mesh.material.color.setHex(FUR[furIdx]));
+    ensureAudio(); beep(520, 0.08, 'triangle', 0.12);
+  });
+  hands.push(h);
+}
+
+function buzz(h, strength, ms) {
+  try {
+    const a = h.pad && h.pad.hapticActuators && h.pad.hapticActuators[0];
+    if (a && a.pulse) a.pulse(strength, ms);
+    else if (h.pad && h.pad.vibrationActuator) h.pad.vibrationActuator.playEffect('dual-rumble', { duration: ms, strongMagnitude: strength, weakMagnitude: strength });
+  } catch (e) {}
+}
+
+/* ============ СОСТОЯНИЕ ИГРЫ ============ */
+function safeGet(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+function safeSet(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
+
+let state = 'menu';       // menu | play | over
+let score = 0, lives = 3, level = 1, collected = 0;
+let best = +(safeGet('gilla2best') || 0);
+let invuln = 0, pingT = 10, pingShow = 0, lockUntil = 0, hudT = 0;
+const vel = new THREE.Vector3();
+const SPAWN = new THREE.Vector3(0, 0, 0);
+
+/* ---- бананы ---- */
+const bananas = [];
+const bananaGeo = new THREE.TorusGeometry(0.2, 0.07, 8, 18, Math.PI * 1.3);
+const bananaMat = new THREE.MeshStandardMaterial({ color: 0xffe14a, emissive: 0xffb800, emissiveIntensity: 0.7 });
+for (let i = 0; i < 12; i++) {
+  const m = new THREE.Mesh(bananaGeo, bananaMat);
+  m.visible = false;
+  scene.add(m);
+  bananas.push(m);
+}
+function placeBanana(m) {
+  const t = tops[Math.floor(Math.random() * tops.length)];
+  m.position.set(t.x + (Math.random() - 0.5), t.y + 0.9, t.z + (Math.random() - 0.5));
+  m.visible = true;
+}
+
+/* ---- монстр ---- */
+const mon = { group: new THREE.Group(), stun: 0, kb: new THREE.Vector3(), hitCool: 0 };
+{
+  mon.body = new THREE.Mesh(
+    new THREE.IcosahedronGeometry(0.45, 1),
+    new THREE.MeshStandardMaterial({ color: 0x8a0f1f, emissive: 0x330008, flatShading: true })
+  );
+  mon.group.add(mon.body);
+  const eyeMat = new THREE.MeshBasicMaterial({ color: 0xffee33 });
+  for (const sx of [-0.17, 0.17]) {
+    const e = new THREE.Mesh(new THREE.SphereGeometry(0.07, 8, 8), eyeMat);
+    e.position.set(sx, 0.1, 0.38);
+    mon.group.add(e);
+  }
+  mon.group.add(new THREE.PointLight(0xff2040, 1.4, 8));
+  mon.beacon = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.06, 0.06, 60, 6),
+    new THREE.MeshBasicMaterial({ color: 0xff3050, transparent: true, opacity: 0.6, depthTest: false })
+  );
+  mon.beacon.position.y = 30;
+  mon.beacon.visible = false;
+  mon.beacon.renderOrder = 10;
+  mon.group.add(mon.beacon);
+  mon.group.visible = false;
+  scene.add(mon.group);
+}
+function respawnMonster() {
+  const a = Math.random() * Math.PI * 2;
+  mon.group.position.set(Math.cos(a) * 28, 3, Math.sin(a) * 28 - 6);
+  mon.stun = 0; mon.kb.set(0, 0, 0);
+  mon.body.material.color.setHex(0x8a0f1f);
+}
+
+/* ---- красная вспышка при ударе ---- */
+const flash = new THREE.Mesh(
+  new THREE.SphereGeometry(0.35, 12, 8),
+  new THREE.MeshBasicMaterial({ color: 0xff0020, side: THREE.BackSide, transparent: true, opacity: 0, depthTest: false })
+);
+flash.renderOrder = 999;
+camera.add(flash);
+let flashA = 0;
+
+function teleportToSpawn() {
+  rig.position.copy(SPAWN);
+  vel.set(0, 0, 0);
+  hands.forEach(h => { h.has = false; });
+  launchHist.length = 0; wasTouching = false;
+}
+
+function startGame() {
+  score = 0; lives = 3; level = 1; collected = 0;
+  invuln = 3; pingT = 10; pingShow = 0;
+  state = 'play';
+  menu.mesh.visible = false;
+  teleportToSpawn();
+  bananas.forEach(placeBanana);
+  mon.group.visible = true;
+  respawnMonster();
+  beep(440, 0.12, 'square', 0.1); setTimeout(() => beep(660, 0.15, 'square', 0.1), 120);
+  drawHud();
+}
+
+function gameOver() {
+  state = 'over';
+  if (score > best) { best = score; safeSet('gilla2best', String(best)); }
+  lockUntil = performance.now() + 1500;
+  mon.group.visible = false;
+  bananas.forEach(b => b.visible = false);
+  teleportToSpawn();
+  menu.mesh.visible = true;
+  drawMenu(); drawHud();
+  beep(300, 0.5, 'sawtooth', 0.15, -200);
+}
+
+function loseLife() {
+  lives--;
+  flashA = 1;
+  hands.forEach(h => buzz(h, 1, 200));
+  beep(160, 0.35, 'sawtooth', 0.2, -80);
+  if (lives <= 0) { gameOver(); return; }
+  teleportToSpawn();
+  respawnMonster();
+  invuln = 3;
+  drawHud();
+}
+
+/* ============ ФИЗИКА ПЕРЕДВИЖЕНИЯ ============ */
+function collide(p, r) {
+  let best = null, bd = 0;
+  for (const s of solids) {
+    const cx = Math.max(s.min.x, Math.min(p.x, s.max.x));
+    const cy = Math.max(s.min.y, Math.min(p.y, s.max.y));
+    const cz = Math.max(s.min.z, Math.min(p.z, s.max.z));
+    const dx = p.x - cx, dy = p.y - cy, dz = p.z - cz;
+    const d2 = dx * dx + dy * dy + dz * dz;
+    if (d2 >= r * r) continue;
+    let nx = 0, ny = 0, nz = 0, depth;
+    const d = Math.sqrt(d2);
+    if (d > 1e-6) { nx = dx / d; ny = dy / d; nz = dz / d; depth = r - d; }
+    else {
+      const lx = p.x - s.min.x, hx = s.max.x - p.x, ly = p.y - s.min.y, hy = s.max.y - p.y, lz = p.z - s.min.z, hz = s.max.z - p.z;
+      const m = Math.min(lx, hx, ly, hy, lz, hz);
+      if (m === lx) nx = -1; else if (m === hx) nx = 1;
+      else if (m === ly) ny = -1; else if (m === hy) ny = 1;
+      else if (m === lz) nz = -1; else nz = 1;
+      depth = m + r;
+    }
+    if (depth > bd) { bd = depth; best = { nx, ny, nz, depth, s }; }
+  }
+  return best;
+}
+
+const _d = new THREE.Vector3(), _sum = new THREE.Vector3(), _a = new THREE.Vector3();
+const launchHist = [];
+let wasTouching = false, lastBouncy = false;
+
+function locomotion(dt) {
+  _sum.set(0, 0, 0);
+  let cnt = 0, bouncy = false;
+  const y0 = rig.position.y;
+
+  for (const h of hands) {
+    const p = h.grip.position;
+    if (!h.has) { h.prev.copy(p); h.has = true; }
+    h.w.copy(p).add(rig.position);
+    const hit = collide(h.w, HAND_R);
+    h.hit = hit;
+    h.handVel.copy(p).sub(h.prev).divideScalar(dt);
+    if (hit) {
+      _d.copy(p).sub(h.prev);
+      if (_d.length() > 0.5) _d.set(0, 0, 0);        // сбой трекинга
+      _sum.add(_d); cnt++;
+      if (hit.s.bouncy) bouncy = true;
+      rig.position.x += hit.nx * hit.depth;
+      rig.position.y += hit.ny * hit.depth;
+      rig.position.z += hit.nz * hit.depth;
+      if (!h.touching) {
+        const sp = Math.min(1, h.handVel.length() / 3);
+        buzz(h, 0.2 + 0.6 * sp, 30);
+        beep(90 + Math.random() * 30, 0.06, 'sine', 0.12 + 0.1 * sp);
+      }
+    }
+    h.touching = !!hit;
+    h.prev.copy(p);
+  }
+
+  let grounded = false;
+  if (cnt > 0) {
+    _sum.divideScalar(cnt);
+    rig.position.sub(_sum);
+    launchHist.push(_sum.clone().multiplyScalar(-1 / dt));
+    if (launchHist.length > 5) launchHist.shift();
+    vel.set(0, 0, 0);
+    wasTouching = true; lastBouncy = bouncy;
+  } else {
+    if (wasTouching) {
+      if (launchHist.length) {
+        _a.set(0, 0, 0);
+        launchHist.forEach(v => _a.add(v));
+        _a.divideScalar(launchHist.length).multiplyScalar(BOOST * (lastBouncy ? BOUNCE : 1));
+        vel.copy(_a);
+      }
+      launchHist.length = 0; wasTouching = false;
+    }
+    vel.y -= G * dt;
+    const sp = vel.length();
+    if (sp > MAXV) vel.multiplyScalar(MAXV / sp);
+    rig.position.addScaledVector(vel, dt);
+  }
+
+  // «ноги»: приземление на верх платформ
+  for (const s of solids) {
+    const top = s.max.y;
+    if (y0 >= top - 0.05 && rig.position.y < top && vel.y <= 0 &&
+        rig.position.x > s.min.x - 0.25 && rig.position.x < s.max.x + 0.25 &&
+        rig.position.z > s.min.z - 0.25 && rig.position.z < s.max.z + 0.25) {
+      rig.position.y = top;
+      vel.y = 0;
+      grounded = true;
+    }
+  }
+  if (grounded && cnt === 0) { const f = Math.max(0, 1 - 8 * dt); vel.x *= f; vel.z *= f; }
+
+  rig.position.x = Math.max(-ARENA + 0.5, Math.min(ARENA - 0.5, rig.position.x));
+  rig.position.z = Math.max(-ARENA + 0.5, Math.min(ARENA - 0.5, rig.position.z));
+  if (rig.position.y < -12) teleportToSpawn();
+}
+
+/* ============ ИГРОВАЯ ЛОГИКА ============ */
+const _head = new THREE.Vector3(), _dir = new THREE.Vector3(), _hv = new THREE.Vector3();
+
+function gameLogic(dt) {
+  camera.getWorldPosition(_head);
+  invuln = Math.max(0, invuln - dt);
+  mon.hitCool = Math.max(0, mon.hitCool - dt);
+
+  // бананы
+  for (const b of bananas) {
+    if (!b.visible) continue;
+    b.rotation.y += dt * 2.5;
+    b.position.y += Math.sin(performance.now() / 300 + b.position.x) * 0.002;
+    let near = b.position.distanceTo(_head) < 0.6;
+    if (!near) for (const h of hands) if (b.position.distanceTo(h.w) < 0.5) { near = true; break; }
+    if (near) {
+      score++; collected++;
+      placeBanana(b);
+      beep(880, 0.08, 'triangle', 0.15); setTimeout(() => beep(1320, 0.1, 'triangle', 0.12), 70);
+      hands.forEach(h => buzz(h, 0.4, 40));
+      const nl = 1 + Math.floor(collected / 8);
+      if (nl !== level) { level = nl; beep(523, 0.15, 'square', 0.1); setTimeout(() => beep(784, 0.2, 'square', 0.1), 150); }
+      drawHud();
+    }
+  }
+
+  // монстр
+  const mp = mon.group.position;
+  if (mon.stun > 0) {
+    mon.stun -= dt;
+    mp.addScaledVector(mon.kb, dt);
+    mon.kb.multiplyScalar(Math.max(0, 1 - 3 * dt));
+    if (mon.stun <= 0) mon.body.material.color.setHex(0x8a0f1f);
+  } else {
+    _dir.copy(_head).sub(mp);
+    const dist = _dir.length();
+    _dir.normalize();
+    const speed = Math.min(2.2 + 0.35 * (level - 1), 6);
+    mp.addScaledVector(_dir, speed * dt);
+    mon.group.lookAt(_head);
+    if (invuln <= 0 && dist < 0.65) loseLife();
+  }
+  mp.y = Math.max(mp.y, 0.6);
+  mon.body.rotation.z += dt * 2;
+
+  // удар рукой
+  if (mon.stun <= 0 && mon.hitCool <= 0) {
+    for (const h of hands) {
+      _hv.copy(h.handVel).add(vel);
+      const sp = _hv.length();
+      if (sp > 3 && h.w.distanceTo(mp) < 0.55) {
+        mon.stun = 3.5; mon.hitCool = 0.5;
+        mon.kb.copy(_hv).normalize().multiplyScalar(9);
+        mon.body.material.color.setHex(0x667799);
+        score += 3;
+        buzz(h, 1, 120);
+        beep(220, 0.25, 'square', 0.2, 300);
+        drawHud();
+        break;
+      }
+    }
+  }
+
+  // сонар: монстр виден сквозь стены
+  pingT -= dt;
+  if (pingT <= 0) { pingT = 18; pingShow = 3; beep(1000, 0.4, 'sine', 0.12, -600); }
+  if (pingShow > 0) { pingShow -= dt; mon.beacon.visible = true; } else mon.beacon.visible = false;
+
+  // вспышка
+  if (flashA > 0) { flashA = Math.max(0, flashA - dt * 1.5); flash.material.opacity = flashA * 0.7; }
+
+  hudT += dt;
+  if (hudT > 0.25) { hudT = 0; drawHud(); }
+}
+
+/* ============ ЦИКЛ ============ */
+const clock = new THREE.Clock();
+let orbit = 0;
+
+renderer.xr.addEventListener('sessionstart', () => {
+  document.getElementById('info').style.display = 'none';
+  teleportToSpawn();
+});
+renderer.xr.addEventListener('sessionend', () => {
+  document.getElementById('info').style.display = '';
+  camera.position.set(0, 0, 0);
+});
+
+drawMenu(); drawHud();
+
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.05) || 0.011;
+  if (renderer.xr.isPresenting) {
+    locomotion(dt);
+    if (state === 'play') gameLogic(dt);
+  } else {
+    // обзор арены на мониторе
+    orbit += dt * 0.15;
+    camera.position.set(Math.cos(orbit) * 26, 14, -10 + Math.sin(orbit) * 26);
+    camera.lookAt(0, 3, -10);
+  }
+  renderer.render(scene, camera);
+});
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>
